@@ -1,0 +1,841 @@
+import 'dart:async';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:maplibre_gl/maplibre_gl.dart';
+
+import '../services/goongmapservice.dart';
+
+class GoongMapScreen extends StatefulWidget {
+  const GoongMapScreen({super.key});
+
+  @override
+  State<GoongMapScreen> createState() => _GoongMapScreenState();
+}
+
+class _GoongMapScreenState extends State<GoongMapScreen> {
+  final String mapTileKey = 'FLbT8e0e397WFTFXYPCMszh5M0ne8dD28KZDqwp4';
+  final String goongApiKey = 'UBltZfRtnZOwkDS6xuaozaG5P2mHjtbFHb75qO1i';
+
+  late final GoongMapService goongMapService;
+
+  MapLibreMapController? mapController;
+
+  final TextEditingController startController = TextEditingController();
+  final TextEditingController endController = TextEditingController();
+
+  List<dynamic> suggestions = [];
+  String activeInput = '';
+
+  LatLng? startLatLng;
+  LatLng? endLatLng;
+
+  Symbol? startSymbol;
+  Symbol? endSymbol;
+  Symbol? motorbikeSymbol;
+
+  Line? routeLine;
+
+  List<LatLng> routePoints = [];
+  List<double> routeCumulativeDistanceKm = [];
+
+  String distanceText = '';
+  String durationText = '';
+
+  double totalDistanceKm = 0;
+  double traveledDistanceKm = 0;
+  double currentSpeedKmh = 0;
+
+  final double fakeSpeedKmh = 35;
+
+  bool isLoadingRoute = false;
+  bool isTripStarted = false;
+  bool isMotorbikeIconLoaded = false;
+
+  static const double _motorbikeIconSize = 0.22;
+  static const String _motorbikeIconAnchor = 'center';
+  static const double _motorbikeLookAheadKm = 0.03;
+
+  Timer? tripTimer;
+
+  @override
+  void initState() {
+    super.initState();
+
+    goongMapService = GoongMapService(
+      goongApiKey: goongApiKey,
+    );
+  }
+
+  Future<void> loadMotorbikeIcon() async {
+    if (mapController == null || isMotorbikeIconLoaded) return;
+
+    try {
+      final ByteData bytes = await rootBundle.load(
+        'assets/images/motorbike.png',
+      );
+
+      final Uint8List imageBytes = bytes.buffer.asUint8List();
+
+      await mapController!.addImage(
+        'motorbike-icon',
+        imageBytes,
+      );
+
+      isMotorbikeIconLoaded = true;
+    } catch (e) {
+      showMessage(
+        'Không load được ảnh xe máy. Kiểm tra assets/icons/motorbike.png và pubspec.yaml',
+      );
+    }
+  }
+
+  Future<void> searchPlace(String input, String type) async {
+    if (input.trim().isEmpty) {
+      setState(() {
+        suggestions = [];
+      });
+      return;
+    }
+
+    activeInput = type;
+
+    try {
+      final result = await goongMapService.searchPlace(input);
+
+      setState(() {
+        suggestions = result;
+      });
+    } catch (e) {
+      showMessage(e.toString());
+    }
+  }
+
+  Future<void> selectPlace(dynamic place) async {
+    try {
+      final result = await goongMapService.getPlaceDetail(place);
+
+      if (result == null) return;
+
+      if (activeInput == 'start') {
+        startController.text = result.description;
+        startLatLng = result.latLng;
+
+        await addStartMarker(result.latLng);
+      } else {
+        endController.text = result.description;
+        endLatLng = result.latLng;
+
+        await addEndMarker(result.latLng);
+      }
+
+      setState(() {
+        suggestions = [];
+      });
+
+      mapController?.animateCamera(
+        CameraUpdate.newLatLngZoom(result.latLng, 15),
+      );
+    } catch (e) {
+      showMessage(e.toString());
+    }
+  }
+
+  Future<void> autoSelectFirstPlace(String input, String type) async {
+    try {
+      final result = await goongMapService.autoSelectFirstPlace(input);
+
+      if (result == null) return;
+
+      if (type == 'start') {
+        startController.text = result.description;
+        startLatLng = result.latLng;
+
+        await addStartMarker(result.latLng);
+      } else {
+        endController.text = result.description;
+        endLatLng = result.latLng;
+
+        await addEndMarker(result.latLng);
+      }
+    } catch (e) {
+      showMessage(e.toString());
+    }
+  }
+
+  Future<void> addStartMarker(LatLng latLng) async {
+    if (startSymbol != null) {
+      await mapController?.removeSymbol(startSymbol!);
+    }
+
+    startSymbol = await mapController?.addSymbol(
+      SymbolOptions(
+        geometry: latLng,
+        iconImage: 'marker-15',
+        iconSize: 1.5,
+        textField: 'Điểm đi',
+        textOffset: const Offset(0, 1.5),
+      ),
+    );
+  }
+
+  Future<void> addEndMarker(LatLng latLng) async {
+    if (endSymbol != null) {
+      await mapController?.removeSymbol(endSymbol!);
+    }
+
+    endSymbol = await mapController?.addSymbol(
+      SymbolOptions(
+        geometry: latLng,
+        iconImage: 'marker-15',
+        iconSize: 1.5,
+        textField: 'Điểm đến',
+        textOffset: const Offset(0, 1.5),
+      ),
+    );
+  }
+
+  Future<void> hideStartMarkerForTrip() async {
+    if (startSymbol != null) {
+      await mapController?.removeSymbol(startSymbol!);
+      startSymbol = null;
+    }
+  }
+
+  Future<void> restoreStartMarker() async {
+    if (startLatLng != null && startSymbol == null) {
+      await addStartMarker(startLatLng!);
+    }
+  }
+
+  Future<void> drawRoute() async {
+    setState(() {
+      isLoadingRoute = true;
+    });
+
+    tripTimer?.cancel();
+
+    if (startLatLng == null && startController.text.trim().isNotEmpty) {
+      await autoSelectFirstPlace(startController.text.trim(), 'start');
+    }
+
+    if (endLatLng == null && endController.text.trim().isNotEmpty) {
+      await autoSelectFirstPlace(endController.text.trim(), 'end');
+    }
+
+    if (startLatLng == null || endLatLng == null) {
+      setState(() {
+        isLoadingRoute = false;
+      });
+
+      showMessage('Vui lòng nhập hoặc chọn đầy đủ điểm đi và điểm đến');
+      return;
+    }
+
+    try {
+      final routeResult = await goongMapService.getDirection(
+        startLatLng: startLatLng!,
+        endLatLng: endLatLng!,
+      );
+
+      routePoints = routeResult.points;
+      routeCumulativeDistanceKm = buildCumulativeDistances(routePoints);
+
+      totalDistanceKm = routeCumulativeDistanceKm.isEmpty
+          ? 0
+          : routeCumulativeDistanceKm.last;
+
+      traveledDistanceKm = 0;
+      currentSpeedKmh = 0;
+      isTripStarted = false;
+
+      if (motorbikeSymbol != null) {
+        await mapController?.removeSymbol(motorbikeSymbol!);
+        motorbikeSymbol = null;
+      }
+
+      if (routeLine != null) {
+        await mapController?.removeLine(routeLine!);
+      }
+
+      routeLine = await mapController?.addLine(
+        LineOptions(
+          geometry: routePoints,
+          lineWidth: 5,
+          lineOpacity: 0.9,
+        ),
+      );
+
+      setState(() {
+        distanceText = routeResult.distanceText;
+        durationText = routeResult.durationText;
+        suggestions = [];
+        isLoadingRoute = false;
+      });
+
+      zoomToRoute();
+    } catch (e) {
+      setState(() {
+        isLoadingRoute = false;
+      });
+
+      showMessage(e.toString());
+    }
+  }
+
+  Future<void> startTripSimulation() async {
+    if (routePoints.isEmpty) {
+      showMessage('Bạn cần tìm đường trước khi bắt đầu chuyến đi');
+      return;
+    }
+
+    if (mapController == null) {
+      showMessage('Bản đồ chưa sẵn sàng');
+      return;
+    }
+
+    await loadMotorbikeIcon();
+
+    if (!isMotorbikeIconLoaded) {
+      showMessage('Icon xe máy chưa được load');
+      return;
+    }
+
+    tripTimer?.cancel();
+
+    traveledDistanceKm = 0;
+    currentSpeedKmh = fakeSpeedKmh;
+
+    setState(() {
+      isTripStarted = true;
+    });
+
+    final LatLng firstPoint = routePoints.first;
+
+    if (motorbikeSymbol != null) {
+      await mapController?.removeSymbol(motorbikeSymbol!);
+    }
+
+    await hideStartMarkerForTrip();
+
+    motorbikeSymbol = await mapController?.addSymbol(
+      _buildMotorbikeSymbolOptions(
+        firstPoint,
+        getBearingAtDistance(0),
+      ),
+    );
+
+    mapController?.animateCamera(
+      CameraUpdate.newLatLngZoom(firstPoint, 17),
+    );
+
+    const int intervalMs = 300;
+
+    tripTimer = Timer.periodic(
+      const Duration(milliseconds: intervalMs),
+          (timer) async {
+        final double distancePerTickKm =
+            fakeSpeedKmh * intervalMs / 3600000;
+
+        traveledDistanceKm += distancePerTickKm;
+
+        if (traveledDistanceKm >= totalDistanceKm) {
+          traveledDistanceKm = totalDistanceKm;
+          currentSpeedKmh = 0;
+
+          final LatLng lastPoint = routePoints.last;
+
+          if (motorbikeSymbol != null) {
+            await mapController?.updateSymbol(
+              motorbikeSymbol!,
+              _buildMotorbikeSymbolOptions(
+                lastPoint,
+                getBearingAtDistance(totalDistanceKm),
+              ),
+            );
+          }
+
+          mapController?.animateCamera(
+            CameraUpdate.newLatLng(lastPoint),
+          );
+
+          timer.cancel();
+
+          await restoreStartMarker();
+
+          setState(() {
+            isTripStarted = false;
+          });
+
+          showMessage('Đã đến điểm đến');
+          return;
+        }
+
+        final LatLng currentPosition = getPositionByDistance(
+          traveledDistanceKm,
+        );
+
+        if (motorbikeSymbol != null) {
+          await mapController?.updateSymbol(
+            motorbikeSymbol!,
+            _buildMotorbikeSymbolOptions(
+              currentPosition,
+              getBearingAtDistance(traveledDistanceKm),
+            ),
+          );
+        }
+
+        mapController?.animateCamera(
+          CameraUpdate.newLatLng(currentPosition),
+        );
+
+        setState(() {});
+      },
+    );
+  }
+
+  List<double> buildCumulativeDistances(List<LatLng> points) {
+    final List<double> cumulative = [];
+
+    if (points.isEmpty) {
+      return cumulative;
+    }
+
+    double total = 0;
+    cumulative.add(0);
+
+    for (int i = 0; i < points.length - 1; i++) {
+      final double segmentDistance = calculateDistanceKm(
+        points[i].latitude,
+        points[i].longitude,
+        points[i + 1].latitude,
+        points[i + 1].longitude,
+      );
+
+      total += segmentDistance;
+      cumulative.add(total);
+    }
+
+    return cumulative;
+  }
+
+  LatLng getPositionByDistance(double distanceKm) {
+    if (routePoints.isEmpty) {
+      return const LatLng(10.762622, 106.660172);
+    }
+
+    if (distanceKm <= 0) {
+      return routePoints.first;
+    }
+
+    if (distanceKm >= totalDistanceKm) {
+      return routePoints.last;
+    }
+
+    for (int i = 0; i < routeCumulativeDistanceKm.length - 1; i++) {
+      final double startDistance = routeCumulativeDistanceKm[i];
+      final double endDistance = routeCumulativeDistanceKm[i + 1];
+
+      if (distanceKm >= startDistance && distanceKm <= endDistance) {
+        final LatLng startPoint = routePoints[i];
+        final LatLng endPoint = routePoints[i + 1];
+
+        final double segmentLength = endDistance - startDistance;
+
+        if (segmentLength == 0) {
+          return endPoint;
+        }
+
+        final double ratio = (distanceKm - startDistance) / segmentLength;
+
+        final double lat = startPoint.latitude +
+            (endPoint.latitude - startPoint.latitude) * ratio;
+
+        final double lng = startPoint.longitude +
+            (endPoint.longitude - startPoint.longitude) * ratio;
+
+        return LatLng(lat, lng);
+      }
+    }
+
+    return routePoints.last;
+  }
+
+  SymbolOptions _buildMotorbikeSymbolOptions(
+    LatLng position,
+    double bearing,
+  ) {
+    return SymbolOptions(
+      geometry: position,
+      iconImage: 'motorbike-icon',
+      iconSize: _motorbikeIconSize,
+      iconAnchor: _motorbikeIconAnchor,
+      iconRotate: bearing - 90,
+      zIndex: 10,
+    );
+  }
+
+  double getBearingAtDistance(double distanceKm) {
+    if (routePoints.length < 2) {
+      return 0;
+    }
+
+    final LatLng from = getPositionByDistance(distanceKm);
+    final LatLng to = getPositionByDistance(
+      min(distanceKm + _motorbikeLookAheadKm, totalDistanceKm),
+    );
+
+    if (from.latitude != to.latitude || from.longitude != to.longitude) {
+      return calculateBearing(
+        from.latitude,
+        from.longitude,
+        to.latitude,
+        to.longitude,
+      );
+    }
+
+    if (distanceKm <= 0) {
+      return calculateBearing(
+        routePoints[0].latitude,
+        routePoints[0].longitude,
+        routePoints[1].latitude,
+        routePoints[1].longitude,
+      );
+    }
+
+    final int lastIndex = routePoints.length - 1;
+
+    return calculateBearing(
+      routePoints[lastIndex - 1].latitude,
+      routePoints[lastIndex - 1].longitude,
+      routePoints[lastIndex].latitude,
+      routePoints[lastIndex].longitude,
+    );
+  }
+
+  double calculateBearing(
+    double lat1,
+    double lon1,
+    double lat2,
+    double lon2,
+  ) {
+    final double dLon = degreesToRadians(lon2 - lon1);
+    final double lat1Rad = degreesToRadians(lat1);
+    final double lat2Rad = degreesToRadians(lat2);
+
+    final double y = sin(dLon) * cos(lat2Rad);
+    final double x = cos(lat1Rad) * sin(lat2Rad) -
+        sin(lat1Rad) * cos(lat2Rad) * cos(dLon);
+
+    final double bearingRad = atan2(y, x);
+
+    return (bearingRad * 180 / pi + 360) % 360;
+  }
+
+  double calculateDistanceKm(
+      double lat1,
+      double lon1,
+      double lat2,
+      double lon2,
+      ) {
+    const double earthRadiusKm = 6371;
+
+    final double dLat = degreesToRadians(lat2 - lat1);
+    final double dLon = degreesToRadians(lon2 - lon1);
+
+    final double a =
+        sin(dLat / 2) * sin(dLat / 2) +
+            cos(degreesToRadians(lat1)) *
+                cos(degreesToRadians(lat2)) *
+                sin(dLon / 2) *
+                sin(dLon / 2);
+
+    final double c = 2 * atan2(sqrt(a), sqrt(1 - a));
+
+    return earthRadiusKm * c;
+  }
+
+  double degreesToRadians(double degrees) {
+    return degrees * pi / 180;
+  }
+
+  void zoomToRoute() {
+    if (startLatLng == null || endLatLng == null) return;
+
+    mapController?.animateCamera(
+      CameraUpdate.newLatLngBounds(
+        LatLngBounds(
+          southwest: LatLng(
+            min(startLatLng!.latitude, endLatLng!.latitude),
+            min(startLatLng!.longitude, endLatLng!.longitude),
+          ),
+          northeast: LatLng(
+            max(startLatLng!.latitude, endLatLng!.latitude),
+            max(startLatLng!.longitude, endLatLng!.longitude),
+          ),
+        ),
+        left: 50,
+        top: 190,
+        right: 50,
+        bottom: 90,
+      ),
+    );
+  }
+
+  void zoomIn() {
+    mapController?.animateCamera(
+      CameraUpdate.zoomIn(),
+    );
+  }
+
+  void zoomOut() {
+    mapController?.animateCamera(
+      CameraUpdate.zoomOut(),
+    );
+  }
+
+  Future<void> stopTrip() async {
+    tripTimer?.cancel();
+
+    await restoreStartMarker();
+
+    setState(() {
+      isTripStarted = false;
+      currentSpeedKmh = 0;
+    });
+  }
+
+  void showMessage(String message) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          message.replaceAll('Exception: ', ''),
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    tripTimer?.cancel();
+    startController.dispose();
+    endController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final String styleUrl =
+        'https://tiles.goong.io/assets/goong_map_web.json?api_key=$mapTileKey';
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Demo Bản Đồ Goong'),
+      ),
+      body: Stack(
+        children: [
+          MapLibreMap(
+            styleString: styleUrl,
+            initialCameraPosition: const CameraPosition(
+              target: LatLng(10.762622, 106.660172),
+              zoom: 13,
+            ),
+            onMapCreated: (controller) async {
+              mapController = controller;
+              await loadMotorbikeIcon();
+            },
+          ),
+
+          buildSearchPanel(),
+
+          buildZoomButtons(),
+        ],
+      ),
+    );
+  }
+
+  Widget buildSearchPanel() {
+    return Positioned(
+      top: 16,
+      left: 16,
+      right: 16,
+      child: Column(
+        children: [
+          buildInputField(
+            controller: startController,
+            hintText: 'Nhập điểm đi',
+            icon: Icons.my_location,
+            type: 'start',
+          ),
+
+          const SizedBox(height: 8),
+
+          buildInputField(
+            controller: endController,
+            hintText: 'Nhập điểm đến',
+            icon: Icons.location_on,
+            type: 'end',
+          ),
+
+          const SizedBox(height: 8),
+
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: ElevatedButton.icon(
+              onPressed: isLoadingRoute ? null : drawRoute,
+              icon: isLoadingRoute
+                  ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                ),
+              )
+                  : const Icon(Icons.route),
+              label: Text(
+                isLoadingRoute ? 'Đang tìm đường...' : 'Tìm đường',
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 8),
+
+          if (routePoints.isNotEmpty)
+            SizedBox(
+              width: double.infinity,
+              height: 48,
+              child: ElevatedButton.icon(
+                onPressed: isTripStarted ? stopTrip : startTripSimulation,
+                icon: Icon(
+                  isTripStarted ? Icons.stop : Icons.motorcycle,
+                ),
+                label: Text(
+                  isTripStarted ? 'Dừng chuyến đi' : 'Bắt đầu chuyến đi',
+                ),
+              ),
+            ),
+
+          if (distanceText.isNotEmpty && durationText.isNotEmpty)
+            buildRouteInfo(),
+
+          if (suggestions.isNotEmpty)
+            buildSuggestionList(),
+        ],
+      ),
+    );
+  }
+
+  Widget buildInputField({
+    required TextEditingController controller,
+    required String hintText,
+    required IconData icon,
+    required String type,
+  }) {
+    return TextField(
+      controller: controller,
+      decoration: InputDecoration(
+        hintText: hintText,
+        prefixIcon: Icon(icon),
+        filled: true,
+        fillColor: Colors.white,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+      ),
+      onChanged: (value) {
+        if (type == 'start') {
+          startLatLng = null;
+        } else {
+          endLatLng = null;
+        }
+
+        searchPlace(value, type);
+      },
+      onTap: () {
+        activeInput = type;
+      },
+    );
+  }
+
+  Widget buildRouteInfo() {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(
+        'Khoảng cách tuyến đường: $distanceText\n'
+            'Thời gian dự kiến: $durationText\n'
+            'Đã đi: ${traveledDistanceKm.toStringAsFixed(2)} km / '
+            '${totalDistanceKm.toStringAsFixed(2)} km\n'
+            'Tốc độ: ${currentSpeedKmh.toStringAsFixed(0)} km/h',
+        style: const TextStyle(
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  Widget buildSuggestionList() {
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      constraints: const BoxConstraints(
+        maxHeight: 250,
+      ),
+      child: ListView.builder(
+        shrinkWrap: true,
+        itemCount: suggestions.length,
+        itemBuilder: (context, index) {
+          final place = suggestions[index];
+
+          return ListTile(
+            leading: const Icon(Icons.place),
+            title: Text(
+              place['description'] ?? '',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            onTap: () {
+              selectPlace(place);
+            },
+          );
+        },
+      ),
+    );
+  }
+
+  Widget buildZoomButtons() {
+    return Positioned(
+      right: 16,
+      bottom: 32,
+      child: Column(
+        children: [
+          FloatingActionButton.small(
+            heroTag: 'zoomIn',
+            onPressed: zoomIn,
+            child: const Icon(Icons.add),
+          ),
+          const SizedBox(height: 8),
+          FloatingActionButton.small(
+            heroTag: 'zoomOut',
+            onPressed: zoomOut,
+            child: const Icon(Icons.remove),
+          ),
+        ],
+      ),
+    );
+  }
+}
