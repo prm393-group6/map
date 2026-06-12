@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../services/goongmapservice.dart';
@@ -53,31 +54,113 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   bool isLoadingRoute = false;
   bool isTripStarted = false;
   bool isMotorbikeIconLoaded = false;
+  bool isMapStyleLoaded = false;
+
+  Completer<void>? _styleLoadedCompleter;
+  Uint8List? _motorbikeImageBytes;
+  Timer? _mapLoadTimer;
 
   static const double _motorbikeIconSize = 0.22;
   static const String _motorbikeIconAnchor = 'center';
   static const double _motorbikeLookAheadKm = 0.03;
+  static const LatLng _defaultMapCenter = LatLng(10.762622, 106.660172);
 
   Timer? tripTimer;
+
+  LatLng get searchBiasLocation {
+    return startLatLng ?? endLatLng ?? _defaultMapCenter;
+  }
 
   @override
   void initState() {
     super.initState();
 
+    _styleLoadedCompleter = Completer<void>();
+    _preloadMotorbikeIcon();
+
     goongMapService = GoongMapService(
       goongApiKey: goongApiKey,
     );
+
+    _checkMapNetwork();
+    _mapLoadTimer = Timer(const Duration(seconds: 20), () {
+      if (!isMapStyleLoaded && mounted) {
+        showMessage(
+          'Bản đồ chưa tải được. Thử Cold Boot emulator hoặc chạy trên điện thoại thật.',
+        );
+      }
+    });
   }
 
-  Future<void> loadMotorbikeIcon() async {
-    if (mapController == null || isMotorbikeIconLoaded) return;
+  Future<void> _checkMapNetwork() async {
+    final styleUrl =
+        'https://tiles.goong.io/assets/goong_map_web.json?api_key=$mapTileKey';
 
+    try {
+      final response = await http.head(Uri.parse(styleUrl)).timeout(
+        const Duration(seconds: 10),
+      );
+
+      if (response.statusCode >= 400 && mounted) {
+        showMessage('Goong trả về lỗi ${response.statusCode}. Kiểm tra Map Tile Key.');
+      }
+    } catch (_) {
+      if (mounted) {
+        showMessage(
+          'Emulator/thiết bị không có internet. Bản đồ cần mạng để tải tiles.',
+        );
+      }
+    }
+  }
+
+  Future<void> _preloadMotorbikeIcon() async {
     try {
       final ByteData bytes = await rootBundle.load(
         'assets/images/motorbike.png',
       );
+      _motorbikeImageBytes = bytes.buffer.asUint8List();
+    } catch (_) {
+      // Icon will be loaded again when starting the trip.
+    }
+  }
 
-      final Uint8List imageBytes = bytes.buffer.asUint8List();
+  Future<bool> waitForMapStyle({
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    if (isMapStyleLoaded) {
+      return true;
+    }
+
+    final completer = _styleLoadedCompleter;
+    if (completer == null) {
+      return false;
+    }
+
+    try {
+      await completer.future.timeout(timeout);
+      return isMapStyleLoaded;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> loadMotorbikeIcon() async {
+    if (mapController == null || isMotorbikeIconLoaded) {
+      return;
+    }
+
+    if (!isMapStyleLoaded) {
+      final ready = await waitForMapStyle();
+      if (!ready) {
+        return;
+      }
+    }
+
+    try {
+      final Uint8List imageBytes = _motorbikeImageBytes ??
+          (await rootBundle.load('assets/images/motorbike.png'))
+              .buffer
+              .asUint8List();
 
       await mapController!.addImage(
         'motorbike-icon',
@@ -87,7 +170,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
       isMotorbikeIconLoaded = true;
     } catch (e) {
       showMessage(
-        'Không load được ảnh xe máy. Kiểm tra assets/icons/motorbike.png và pubspec.yaml',
+        'Không load được ảnh xe máy. Kiểm tra assets/images/motorbike.png và pubspec.yaml',
       );
     }
   }
@@ -103,7 +186,10 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     activeInput = type;
 
     try {
-      final result = await goongMapService.searchPlace(input);
+      final result = await goongMapService.searchPlace(
+        input,
+        location: searchBiasLocation,
+      );
 
       setState(() {
         suggestions = result;
@@ -145,7 +231,10 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
 
   Future<void> autoSelectFirstPlace(String input, String type) async {
     try {
-      final result = await goongMapService.autoSelectFirstPlace(input);
+      final result = await goongMapService.autoSelectFirstPlace(
+        input,
+        location: searchBiasLocation,
+      );
 
       if (result == null) return;
 
@@ -166,6 +255,8 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   }
 
   Future<void> addStartMarker(LatLng latLng) async {
+    if (!await waitForMapStyle()) return;
+
     if (startSymbol != null) {
       await mapController?.removeSymbol(startSymbol!);
     }
@@ -182,6 +273,8 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   }
 
   Future<void> addEndMarker(LatLng latLng) async {
+    if (!await waitForMapStyle()) return;
+
     if (endSymbol != null) {
       await mapController?.removeSymbol(endSymbol!);
     }
@@ -217,24 +310,27 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
 
     tripTimer?.cancel();
 
-    if (startLatLng == null && startController.text.trim().isNotEmpty) {
-      await autoSelectFirstPlace(startController.text.trim(), 'start');
-    }
-
-    if (endLatLng == null && endController.text.trim().isNotEmpty) {
-      await autoSelectFirstPlace(endController.text.trim(), 'end');
-    }
-
-    if (startLatLng == null || endLatLng == null) {
-      setState(() {
-        isLoadingRoute = false;
-      });
-
-      showMessage('Vui lòng nhập hoặc chọn đầy đủ điểm đi và điểm đến');
-      return;
-    }
-
     try {
+      if (!await waitForMapStyle()) {
+        showMessage('Bản đồ đang tải, vui lòng thử lại sau giây lát');
+        return;
+      }
+
+      if (startLatLng == null && startController.text.trim().isNotEmpty) {
+        await autoSelectFirstPlace(startController.text.trim(), 'start');
+      }
+
+      if (endLatLng == null && endController.text.trim().isNotEmpty) {
+        await autoSelectFirstPlace(endController.text.trim(), 'end');
+      }
+
+      if (startLatLng == null || endLatLng == null) {
+        showMessage(
+          'Không xác định được địa điểm. Hãy chọn từ danh sách gợi ý bên dưới',
+        );
+        return;
+      }
+
       final routeResult = await goongMapService.getDirection(
         startLatLng: startLatLng!,
         endLatLng: endLatLng!,
@@ -262,7 +358,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
 
       routeLine = await mapController?.addLine(
         LineOptions(
-          geometry: routePoints,
+          geometry: goongMapService.simplifyRoutePoints(routePoints),
           lineWidth: 5,
           lineOpacity: 0.9,
         ),
@@ -272,16 +368,17 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
         distanceText = routeResult.distanceText;
         durationText = routeResult.durationText;
         suggestions = [];
-        isLoadingRoute = false;
       });
 
       zoomToRoute();
     } catch (e) {
-      setState(() {
-        isLoadingRoute = false;
-      });
-
       showMessage(e.toString());
+    } finally {
+      if (mounted) {
+        setState(() {
+          isLoadingRoute = false;
+        });
+      }
     }
   }
 
@@ -621,6 +718,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
 
   @override
   void dispose() {
+    _mapLoadTimer?.cancel();
     tripTimer?.cancel();
     startController.dispose();
     endController.dispose();
@@ -636,97 +734,105 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
       appBar: AppBar(
         title: const Text('Demo Bản Đồ Goong'),
       ),
-      body: Stack(
+      body: Column(
         children: [
-          MapLibreMap(
-            styleString: styleUrl,
-            initialCameraPosition: const CameraPosition(
-              target: LatLng(10.762622, 106.660172),
-              zoom: 13,
-            ),
-            onMapCreated: (controller) async {
-              mapController = controller;
-              await loadMotorbikeIcon();
-            },
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+            child: buildSearchPanelContent(),
           ),
-
-          buildSearchPanel(),
-
-          buildZoomButtons(),
+          Expanded(
+            child: Stack(
+              children: [
+                MapLibreMap(
+                  styleString: styleUrl,
+                  initialCameraPosition: const CameraPosition(
+                    target: LatLng(10.762622, 106.660172),
+                    zoom: 13,
+                  ),
+                  translucentTextureSurface: true,
+                  onMapCreated: (controller) {
+                    mapController = controller;
+                  },
+                  onStyleLoadedCallback: () {
+                    _mapLoadTimer?.cancel();
+                    isMapStyleLoaded = true;
+                    final completer = _styleLoadedCompleter;
+                    if (completer != null && !completer.isCompleted) {
+                      completer.complete();
+                    }
+                    mapController?.animateCamera(
+                      CameraUpdate.newLatLngZoom(_defaultMapCenter, 13),
+                    );
+                    if (mounted) {
+                      setState(() {});
+                    }
+                  },
+                ),
+                buildZoomButtons(),
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget buildSearchPanel() {
-    return Positioned(
-      top: 16,
-      left: 16,
-      right: 16,
-      child: Column(
-        children: [
-          buildInputField(
-            controller: startController,
-            hintText: 'Nhập điểm đi',
-            icon: Icons.my_location,
-            type: 'start',
+  Widget buildSearchPanelContent() {
+    return Column(
+      children: [
+        buildInputField(
+          controller: startController,
+          hintText: 'Nhập điểm đi',
+          icon: Icons.my_location,
+          type: 'start',
+        ),
+        const SizedBox(height: 8),
+        buildInputField(
+          controller: endController,
+          hintText: 'Nhập điểm đến',
+          icon: Icons.location_on,
+          type: 'end',
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          width: double.infinity,
+          height: 48,
+          child: ElevatedButton.icon(
+            onPressed: isLoadingRoute ? null : drawRoute,
+            icon: isLoadingRoute
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                    ),
+                  )
+                : const Icon(Icons.route),
+            label: Text(
+              isLoadingRoute ? 'Đang tìm đường...' : 'Tìm đường',
+            ),
           ),
-
-          const SizedBox(height: 8),
-
-          buildInputField(
-            controller: endController,
-            hintText: 'Nhập điểm đến',
-            icon: Icons.location_on,
-            type: 'end',
-          ),
-
-          const SizedBox(height: 8),
-
+        ),
+        const SizedBox(height: 8),
+        if (routePoints.isNotEmpty)
           SizedBox(
             width: double.infinity,
             height: 48,
             child: ElevatedButton.icon(
-              onPressed: isLoadingRoute ? null : drawRoute,
-              icon: isLoadingRoute
-                  ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                ),
-              )
-                  : const Icon(Icons.route),
+              onPressed: isTripStarted ? stopTrip : startTripSimulation,
+              icon: Icon(
+                isTripStarted ? Icons.stop : Icons.motorcycle,
+              ),
               label: Text(
-                isLoadingRoute ? 'Đang tìm đường...' : 'Tìm đường',
+                isTripStarted ? 'Dừng chuyến đi' : 'Bắt đầu chuyến đi',
               ),
             ),
           ),
-
-          const SizedBox(height: 8),
-
-          if (routePoints.isNotEmpty)
-            SizedBox(
-              width: double.infinity,
-              height: 48,
-              child: ElevatedButton.icon(
-                onPressed: isTripStarted ? stopTrip : startTripSimulation,
-                icon: Icon(
-                  isTripStarted ? Icons.stop : Icons.motorcycle,
-                ),
-                label: Text(
-                  isTripStarted ? 'Dừng chuyến đi' : 'Bắt đầu chuyến đi',
-                ),
-              ),
-            ),
-
-          if (distanceText.isNotEmpty && durationText.isNotEmpty)
-            buildRouteInfo(),
-
-          if (suggestions.isNotEmpty)
-            buildSuggestionList(),
-        ],
-      ),
+        if (distanceText.isNotEmpty && durationText.isNotEmpty)
+          buildRouteInfo(),
+        if (suggestions.isNotEmpty)
+          buildSuggestionList(),
+      ],
     );
   }
 

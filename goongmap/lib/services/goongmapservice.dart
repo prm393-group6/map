@@ -7,25 +7,44 @@ import 'package:maplibre_gl/maplibre_gl.dart';
 class GoongMapService {
   final String goongApiKey;
 
+  static const Duration _requestTimeout = Duration(seconds: 30);
+  static const int _maxRouteDrawPoints = 500;
+
   GoongMapService({
     required this.goongApiKey,
   });
 
-  Future<List<dynamic>> searchPlace(String input) async {
+  Future<List<dynamic>> searchPlace(
+    String input, {
+    LatLng? location,
+    double radiusKm = 50,
+  }) async {
     if (input.trim().isEmpty) {
       return [];
+    }
+
+    final params = <String, String>{
+      'api_key': goongApiKey,
+      'input': input,
+    };
+
+    if (location != null) {
+      params['location'] = '${location.latitude},${location.longitude}';
+      params['radius'] = radiusKm.toString();
     }
 
     final url = Uri.https(
       'rsapi.goong.io',
       '/Place/AutoComplete',
-      {
-        'api_key': goongApiKey,
-        'input': input,
-      },
+      params,
     );
 
-    final response = await http.get(url);
+    final response = await http.get(url).timeout(
+      _requestTimeout,
+      onTimeout: () {
+        throw Exception('Gợi ý địa điểm quá thời gian chờ. Kiểm tra mạng và thử lại');
+      },
+    );
 
     if (response.statusCode != 200) {
       throw Exception('Không gọi được API gợi ý địa điểm');
@@ -48,7 +67,12 @@ class GoongMapService {
       },
     );
 
-    final response = await http.get(url);
+    final response = await http.get(url).timeout(
+      _requestTimeout,
+      onTimeout: () {
+        throw Exception('Lấy chi tiết địa điểm quá thời gian chờ. Kiểm tra mạng và thử lại');
+      },
+    );
 
     if (response.statusCode != 200) {
       throw Exception('Không gọi được API chi tiết địa điểm');
@@ -66,14 +90,41 @@ class GoongMapService {
     );
   }
 
-  Future<PlaceDetailResult?> autoSelectFirstPlace(String input) async {
-    final predictions = await searchPlace(input);
+  Future<PlaceDetailResult?> autoSelectFirstPlace(
+    String input, {
+    LatLng? location,
+    double radiusKm = 50,
+  }) async {
+    final predictions = await searchPlace(
+      input,
+      location: location,
+      radiusKm: radiusKm,
+    );
 
     if (predictions.isEmpty) {
       return null;
     }
 
     return getPlaceDetail(predictions.first);
+  }
+
+  List<LatLng> simplifyRoutePoints(List<LatLng> points) {
+    if (points.length <= _maxRouteDrawPoints) {
+      return points;
+    }
+
+    final simplified = <LatLng>[];
+    final step = points.length / _maxRouteDrawPoints;
+
+    for (var i = 0; i < _maxRouteDrawPoints; i++) {
+      simplified.add(points[(i * step).floor()]);
+    }
+
+    if (simplified.last != points.last) {
+      simplified.add(points.last);
+    }
+
+    return simplified;
   }
 
   Future<RouteResult> getDirection({
@@ -91,7 +142,12 @@ class GoongMapService {
       },
     );
 
-    final response = await http.get(url);
+    final response = await http.get(url).timeout(
+      _requestTimeout,
+      onTimeout: () {
+        throw Exception('Tìm đường quá thời gian chờ. Kiểm tra mạng và thử lại');
+      },
+    );
 
     if (response.statusCode != 200) {
       throw Exception('Không gọi được API tìm đường');
@@ -118,6 +174,14 @@ class GoongMapService {
     }
 
     final leg = route['legs'][0];
+    final distanceMeters = (leg['distance']['value'] as num?)?.toDouble() ?? 0;
+
+    if (distanceMeters > 300000) {
+      throw Exception(
+        'Tuyến đường quá xa (${leg['distance']['text']}). '
+        'Hãy chọn địa điểm cụ thể từ danh sách gợi ý',
+      );
+    }
 
     return RouteResult(
       points: routePoints,
