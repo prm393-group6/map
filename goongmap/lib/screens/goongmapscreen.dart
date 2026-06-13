@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../services/goongmapservice.dart';
+import 'package:geolocator/geolocator.dart';
 
 class GoongMapScreen extends StatefulWidget {
   const GoongMapScreen({super.key});
@@ -37,6 +38,8 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   Symbol? endSymbol;
   Symbol? motorbikeSymbol;
 
+  Circle? userLocationCircle;
+
   Line? routeLine;
 
   List<LatLng> routePoints = [];
@@ -53,6 +56,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
 
   bool isLoadingRoute = false;
   bool isTripStarted = false;
+  bool isRealTrip = false; // Phân biệt đi thật hay mô phỏng
   bool isMotorbikeIconLoaded = false;
   bool isMapStyleLoaded = false;
 
@@ -65,7 +69,9 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   static const double _motorbikeLookAheadKm = 0.03;
   static const LatLng _defaultMapCenter = LatLng(10.762622, 106.660172);
 
-  Timer? tripTimer;
+  Timer? tripTimer; // Dành cho mô phỏng
+  StreamSubscription<Position>? positionStream; // Dành cho đi thực tế
+  LatLng? lastRealPosition; // Lưu tọa độ GPS lần cập nhật trước
 
   LatLng get searchBiasLocation {
     return startLatLng ?? endLatLng ?? _defaultMapCenter;
@@ -78,9 +84,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     _styleLoadedCompleter = Completer<void>();
     _preloadMotorbikeIcon();
 
-    goongMapService = GoongMapService(
-      goongApiKey: goongApiKey,
-    );
+    goongMapService = GoongMapService(goongApiKey: goongApiKey);
 
     _checkMapNetwork();
     _mapLoadTimer = Timer(const Duration(seconds: 20), () {
@@ -97,12 +101,14 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
         'https://tiles.goong.io/assets/goong_map_web.json?api_key=$mapTileKey';
 
     try {
-      final response = await http.head(Uri.parse(styleUrl)).timeout(
-        const Duration(seconds: 10),
-      );
+      final response = await http
+          .head(Uri.parse(styleUrl))
+          .timeout(const Duration(seconds: 10));
 
       if (response.statusCode >= 400 && mounted) {
-        showMessage('Goong trả về lỗi ${response.statusCode}. Kiểm tra Map Tile Key.');
+        showMessage(
+          'Goong trả về lỗi ${response.statusCode}. Kiểm tra Map Tile Key.',
+        );
       }
     } catch (_) {
       if (mounted) {
@@ -157,15 +163,13 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     }
 
     try {
-      final Uint8List imageBytes = _motorbikeImageBytes ??
-          (await rootBundle.load('assets/images/motorbike.png'))
-              .buffer
-              .asUint8List();
+      final Uint8List imageBytes =
+          _motorbikeImageBytes ??
+          (await rootBundle.load(
+            'assets/images/motorbike.png',
+          )).buffer.asUint8List();
 
-      await mapController!.addImage(
-        'motorbike-icon',
-        imageBytes,
-      );
+      await mapController!.addImage('motorbike-icon', imageBytes);
 
       isMotorbikeIconLoaded = true;
     } catch (e) {
@@ -295,6 +299,10 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
       await mapController?.removeSymbol(startSymbol!);
       startSymbol = null;
     }
+    if (userLocationCircle != null) {
+      await mapController?.removeCircle(userLocationCircle!);
+      userLocationCircle = null;
+    }
   }
 
   Future<void> restoreStartMarker() async {
@@ -309,6 +317,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     });
 
     tripTimer?.cancel();
+    positionStream?.cancel();
 
     try {
       if (!await waitForMapStyle()) {
@@ -382,31 +391,134 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     }
   }
 
-  Future<void> startTripSimulation() async {
+  // --- HÀM MỚI: CHUYẾN ĐI THỰC TẾ (LẮNG NGHE GPS LIÊN TỤC) ---
+  Future<void> startRealTrip() async {
     if (routePoints.isEmpty) {
       showMessage('Bạn cần tìm đường trước khi bắt đầu chuyến đi');
       return;
     }
 
-    if (mapController == null) {
-      showMessage('Bản đồ chưa sẵn sàng');
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      showMessage('Vui lòng bật định vị (GPS) trên thiết bị!');
+      await Geolocator.openLocationSettings();
       return;
     }
+
+    var permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+    if (permission == LocationPermission.deniedForever) {
+      showMessage('Quyền vị trí bị từ chối vĩnh viễn. Đang mở cài đặt App...');
+      await Geolocator.openAppSettings();
+      return;
+    }
+    if (permission == LocationPermission.denied) return;
 
     await loadMotorbikeIcon();
-
-    if (!isMotorbikeIconLoaded) {
-      showMessage('Icon xe máy chưa được load');
-      return;
-    }
+    if (!isMotorbikeIconLoaded) return;
 
     tripTimer?.cancel();
+    positionStream?.cancel();
+
+    traveledDistanceKm = 0;
+    currentSpeedKmh = 0;
+    lastRealPosition = null;
+
+    setState(() {
+      isTripStarted = true;
+      isRealTrip = true;
+    });
+
+    await hideStartMarkerForTrip();
+
+    // Lấy vị trí ban đầu
+    final initialPos = await Geolocator.getCurrentPosition(
+      desiredAccuracy: LocationAccuracy.high,
+    );
+    lastRealPosition = LatLng(initialPos.latitude, initialPos.longitude);
+
+    if (motorbikeSymbol != null) {
+      await mapController?.removeSymbol(motorbikeSymbol!);
+    }
+
+    motorbikeSymbol = await mapController?.addSymbol(
+      _buildMotorbikeSymbolOptions(lastRealPosition!, initialPos.heading),
+    );
+
+    mapController?.animateCamera(
+      CameraUpdate.newLatLngZoom(lastRealPosition!, 17),
+    );
+
+    // Lắng nghe thay đổi vị trí liên tục
+    positionStream =
+        Geolocator.getPositionStream(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            distanceFilter: 2, // Chỉ cập nhật khi đi được 2 mét để tránh nhiễu
+          ),
+        ).listen((Position position) async {
+          final newPosition = LatLng(position.latitude, position.longitude);
+
+          if (lastRealPosition != null) {
+            final double distanceAdd = calculateDistanceKm(
+              lastRealPosition!.latitude,
+              lastRealPosition!.longitude,
+              newPosition.latitude,
+              newPosition.longitude,
+            );
+            traveledDistanceKm += distanceAdd;
+          }
+
+          // position.speed trả về mét/giây. Nhân 3.6 ra km/h
+          currentSpeedKmh = position.speed * 3.6;
+          if (currentSpeedKmh < 0) currentSpeedKmh = 0;
+
+          // Tính góc quay của xe
+          double bearing = position.heading;
+          if (bearing <= 0 && lastRealPosition != null) {
+            bearing = calculateBearing(
+              lastRealPosition!.latitude,
+              lastRealPosition!.longitude,
+              newPosition.latitude,
+              newPosition.longitude,
+            );
+          }
+
+          if (motorbikeSymbol != null) {
+            await mapController?.updateSymbol(
+              motorbikeSymbol!,
+              _buildMotorbikeSymbolOptions(newPosition, bearing),
+            );
+          }
+
+          // Camera đi theo xe
+          mapController?.animateCamera(CameraUpdate.newLatLng(newPosition));
+
+          lastRealPosition = newPosition;
+
+          // Cập nhật lại Text hiển thị
+          if (mounted) setState(() {});
+        });
+  }
+
+  // --- HÀM CŨ: CHUYẾN ĐI MÔ PHỎNG ---
+  Future<void> startTripSimulation() async {
+    if (routePoints.isEmpty) return;
+
+    await loadMotorbikeIcon();
+    if (!isMotorbikeIconLoaded) return;
+
+    tripTimer?.cancel();
+    positionStream?.cancel();
 
     traveledDistanceKm = 0;
     currentSpeedKmh = fakeSpeedKmh;
 
     setState(() {
       isTripStarted = true;
+      isRealTrip = false;
     });
 
     final LatLng firstPoint = routePoints.first;
@@ -418,87 +530,68 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     await hideStartMarkerForTrip();
 
     motorbikeSymbol = await mapController?.addSymbol(
-      _buildMotorbikeSymbolOptions(
-        firstPoint,
-        getBearingAtDistance(0),
-      ),
+      _buildMotorbikeSymbolOptions(firstPoint, getBearingAtDistance(0)),
     );
 
-    mapController?.animateCamera(
-      CameraUpdate.newLatLngZoom(firstPoint, 17),
-    );
+    mapController?.animateCamera(CameraUpdate.newLatLngZoom(firstPoint, 17));
 
     const int intervalMs = 300;
 
-    tripTimer = Timer.periodic(
-      const Duration(milliseconds: intervalMs),
-          (timer) async {
-        final double distancePerTickKm =
-            fakeSpeedKmh * intervalMs / 3600000;
+    tripTimer = Timer.periodic(const Duration(milliseconds: intervalMs), (
+      timer,
+    ) async {
+      final double distancePerTickKm = fakeSpeedKmh * intervalMs / 3600000;
 
-        traveledDistanceKm += distancePerTickKm;
+      traveledDistanceKm += distancePerTickKm;
 
-        if (traveledDistanceKm >= totalDistanceKm) {
-          traveledDistanceKm = totalDistanceKm;
-          currentSpeedKmh = 0;
+      if (traveledDistanceKm >= totalDistanceKm) {
+        traveledDistanceKm = totalDistanceKm;
+        currentSpeedKmh = 0;
 
-          final LatLng lastPoint = routePoints.last;
-
-          if (motorbikeSymbol != null) {
-            await mapController?.updateSymbol(
-              motorbikeSymbol!,
-              _buildMotorbikeSymbolOptions(
-                lastPoint,
-                getBearingAtDistance(totalDistanceKm),
-              ),
-            );
-          }
-
-          mapController?.animateCamera(
-            CameraUpdate.newLatLng(lastPoint),
-          );
-
-          timer.cancel();
-
-          await restoreStartMarker();
-
-          setState(() {
-            isTripStarted = false;
-          });
-
-          showMessage('Đã đến điểm đến');
-          return;
-        }
-
-        final LatLng currentPosition = getPositionByDistance(
-          traveledDistanceKm,
-        );
+        final LatLng lastPoint = routePoints.last;
 
         if (motorbikeSymbol != null) {
           await mapController?.updateSymbol(
             motorbikeSymbol!,
             _buildMotorbikeSymbolOptions(
-              currentPosition,
-              getBearingAtDistance(traveledDistanceKm),
+              lastPoint,
+              getBearingAtDistance(totalDistanceKm),
             ),
           );
         }
 
-        mapController?.animateCamera(
-          CameraUpdate.newLatLng(currentPosition),
-        );
+        mapController?.animateCamera(CameraUpdate.newLatLng(lastPoint));
+        timer.cancel();
+        await restoreStartMarker();
 
-        setState(() {});
-      },
-    );
+        setState(() {
+          isTripStarted = false;
+        });
+
+        showMessage('Đã đến điểm đến');
+        return;
+      }
+
+      final LatLng currentPosition = getPositionByDistance(traveledDistanceKm);
+
+      if (motorbikeSymbol != null) {
+        await mapController?.updateSymbol(
+          motorbikeSymbol!,
+          _buildMotorbikeSymbolOptions(
+            currentPosition,
+            getBearingAtDistance(traveledDistanceKm),
+          ),
+        );
+      }
+
+      mapController?.animateCamera(CameraUpdate.newLatLng(currentPosition));
+      setState(() {});
+    });
   }
 
   List<double> buildCumulativeDistances(List<LatLng> points) {
     final List<double> cumulative = [];
-
-    if (points.isEmpty) {
-      return cumulative;
-    }
+    if (points.isEmpty) return cumulative;
 
     double total = 0;
     cumulative.add(0);
@@ -514,7 +607,6 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
       total += segmentDistance;
       cumulative.add(total);
     }
-
     return cumulative;
   }
 
@@ -523,13 +615,8 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
       return const LatLng(10.762622, 106.660172);
     }
 
-    if (distanceKm <= 0) {
-      return routePoints.first;
-    }
-
-    if (distanceKm >= totalDistanceKm) {
-      return routePoints.last;
-    }
+    if (distanceKm <= 0) return routePoints.first;
+    if (distanceKm >= totalDistanceKm) return routePoints.last;
 
     for (int i = 0; i < routeCumulativeDistanceKm.length - 1; i++) {
       final double startDistance = routeCumulativeDistanceKm[i];
@@ -541,29 +628,25 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
 
         final double segmentLength = endDistance - startDistance;
 
-        if (segmentLength == 0) {
-          return endPoint;
-        }
+        if (segmentLength == 0) return endPoint;
 
         final double ratio = (distanceKm - startDistance) / segmentLength;
 
-        final double lat = startPoint.latitude +
+        final double lat =
+            startPoint.latitude +
             (endPoint.latitude - startPoint.latitude) * ratio;
 
-        final double lng = startPoint.longitude +
+        final double lng =
+            startPoint.longitude +
             (endPoint.longitude - startPoint.longitude) * ratio;
 
         return LatLng(lat, lng);
       }
     }
-
     return routePoints.last;
   }
 
-  SymbolOptions _buildMotorbikeSymbolOptions(
-    LatLng position,
-    double bearing,
-  ) {
+  SymbolOptions _buildMotorbikeSymbolOptions(LatLng position, double bearing) {
     return SymbolOptions(
       geometry: position,
       iconImage: 'motorbike-icon',
@@ -575,9 +658,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   }
 
   double getBearingAtDistance(double distanceKm) {
-    if (routePoints.length < 2) {
-      return 0;
-    }
+    if (routePoints.length < 2) return 0;
 
     final LatLng from = getPositionByDistance(distanceKm);
     final LatLng to = getPositionByDistance(
@@ -603,7 +684,6 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     }
 
     final int lastIndex = routePoints.length - 1;
-
     return calculateBearing(
       routePoints[lastIndex - 1].latitude,
       routePoints[lastIndex - 1].longitude,
@@ -612,31 +692,25 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     );
   }
 
-  double calculateBearing(
-    double lat1,
-    double lon1,
-    double lat2,
-    double lon2,
-  ) {
+  double calculateBearing(double lat1, double lon1, double lat2, double lon2) {
     final double dLon = degreesToRadians(lon2 - lon1);
     final double lat1Rad = degreesToRadians(lat1);
     final double lat2Rad = degreesToRadians(lat2);
 
     final double y = sin(dLon) * cos(lat2Rad);
-    final double x = cos(lat1Rad) * sin(lat2Rad) -
-        sin(lat1Rad) * cos(lat2Rad) * cos(dLon);
+    final double x =
+        cos(lat1Rad) * sin(lat2Rad) - sin(lat1Rad) * cos(lat2Rad) * cos(dLon);
 
     final double bearingRad = atan2(y, x);
-
     return (bearingRad * 180 / pi + 360) % 360;
   }
 
   double calculateDistanceKm(
-      double lat1,
-      double lon1,
-      double lat2,
-      double lon2,
-      ) {
+    double lat1,
+    double lon1,
+    double lat2,
+    double lon2,
+  ) {
     const double earthRadiusKm = 6371;
 
     final double dLat = degreesToRadians(lat2 - lat1);
@@ -644,13 +718,12 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
 
     final double a =
         sin(dLat / 2) * sin(dLat / 2) +
-            cos(degreesToRadians(lat1)) *
-                cos(degreesToRadians(lat2)) *
-                sin(dLon / 2) *
-                sin(dLon / 2);
+        cos(degreesToRadians(lat1)) *
+            cos(degreesToRadians(lat2)) *
+            sin(dLon / 2) *
+            sin(dLon / 2);
 
     final double c = 2 * atan2(sqrt(a), sqrt(1 - a));
-
     return earthRadiusKm * c;
   }
 
@@ -682,19 +755,16 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   }
 
   void zoomIn() {
-    mapController?.animateCamera(
-      CameraUpdate.zoomIn(),
-    );
+    mapController?.animateCamera(CameraUpdate.zoomIn());
   }
 
   void zoomOut() {
-    mapController?.animateCamera(
-      CameraUpdate.zoomOut(),
-    );
+    mapController?.animateCamera(CameraUpdate.zoomOut());
   }
 
   Future<void> stopTrip() async {
     tripTimer?.cancel();
+    positionStream?.cancel();
 
     await restoreStartMarker();
 
@@ -704,15 +774,70 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     });
   }
 
+  Future<void> _getCurrentLocationForStart() async {
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      showMessage('Vui lòng bật định vị (GPS) trên thiết bị!');
+      await Geolocator.openLocationSettings();
+      return;
+    }
+
+    var permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+
+    if (permission == LocationPermission.deniedForever) {
+      showMessage('Quyền vị trí bị từ chối vĩnh viễn. Đang mở cài đặt App...');
+      await Geolocator.openAppSettings();
+      return;
+    }
+
+    if (permission == LocationPermission.denied) {
+      showMessage('Bạn cần cấp quyền để sử dụng chức năng này.');
+      return;
+    }
+
+    showMessage('Đang lấy vị trí hiện tại...');
+
+    try {
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.high,
+      );
+      final target = LatLng(position.latitude, position.longitude);
+
+      startLatLng = target;
+
+      final address = await goongMapService.reverseGeocode(target);
+      startController.text = address;
+
+      await addStartMarker(target);
+
+      if (userLocationCircle != null) {
+        await mapController?.removeCircle(userLocationCircle!);
+      }
+
+      userLocationCircle = await mapController?.addCircle(
+        CircleOptions(
+          geometry: target,
+          circleColor: '#2196F3',
+          circleRadius: 10,
+          circleStrokeWidth: 3,
+          circleStrokeColor: '#FFFFFF',
+        ),
+      );
+
+      mapController?.animateCamera(CameraUpdate.newLatLngZoom(target, 16.5));
+    } catch (e) {
+      showMessage('Lỗi khi lấy vị trí: $e');
+    }
+  }
+
   void showMessage(String message) {
     if (!mounted) return;
 
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          message.replaceAll('Exception: ', ''),
-        ),
-      ),
+      SnackBar(content: Text(message.replaceAll('Exception: ', ''))),
     );
   }
 
@@ -720,6 +845,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
   void dispose() {
     _mapLoadTimer?.cancel();
     tripTimer?.cancel();
+    positionStream?.cancel(); // Đừng quên dọn dẹp bộ nhớ GPS
     startController.dispose();
     endController.dispose();
     super.dispose();
@@ -731,9 +857,8 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
         'https://tiles.goong.io/assets/goong_map_web.json?api_key=$mapTileKey';
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Demo Bản Đồ Goong'),
-      ),
+      resizeToAvoidBottomInset: false,
+      appBar: AppBar(title: const Text('Demo Bản Đồ Goong')),
       body: Column(
         children: [
           Padding(
@@ -783,8 +908,10 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
         buildInputField(
           controller: startController,
           hintText: 'Nhập điểm đi',
-          icon: Icons.my_location,
+          icon: Icons.trip_origin,
           type: 'start',
+          suffixIcon: Icons.my_location,
+          onSuffixTap: _getCurrentLocationForStart,
         ),
         const SizedBox(height: 8),
         buildInputField(
@@ -796,8 +923,12 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
         const SizedBox(height: 8),
         SizedBox(
           width: double.infinity,
-          height: 48,
+          height: 44,
           child: ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF9156F1), // Tím
+              foregroundColor: Colors.white,
+            ),
             onPressed: isLoadingRoute ? null : drawRoute,
             icon: isLoadingRoute
                 ? const SizedBox(
@@ -805,33 +936,81 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
                     height: 18,
                     child: CircularProgressIndicator(
                       strokeWidth: 2,
+                      color: Colors.white,
                     ),
                   )
                 : const Icon(Icons.route),
             label: Text(
               isLoadingRoute ? 'Đang tìm đường...' : 'Tìm đường',
+              style: const TextStyle(fontWeight: FontWeight.bold),
             ),
           ),
         ),
         const SizedBox(height: 8),
-        if (routePoints.isNotEmpty)
+
+        // --- GIAO DIỆN NÚT BẤM KHI TÌM ĐƯỜNG XONG ---
+        if (routePoints.isNotEmpty && !isTripStarted)
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 44,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.orange, // Cam
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: startTripSimulation,
+                    icon: const Icon(Icons.play_circle_fill),
+                    label: const Text(
+                      'Mô phỏng',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: SizedBox(
+                  height: 44,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF9156F1), // Tím
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: startRealTrip,
+                    icon: const Icon(Icons.motorcycle),
+                    label: const Text(
+                      'Đi thực tế',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+        if (isTripStarted)
           SizedBox(
             width: double.infinity,
-            height: 48,
+            height: 44,
             child: ElevatedButton.icon(
-              onPressed: isTripStarted ? stopTrip : startTripSimulation,
-              icon: Icon(
-                isTripStarted ? Icons.stop : Icons.motorcycle,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red,
+                foregroundColor: Colors.white,
               ),
+              onPressed: stopTrip,
+              icon: const Icon(Icons.stop),
               label: Text(
-                isTripStarted ? 'Dừng chuyến đi' : 'Bắt đầu chuyến đi',
+                isRealTrip ? 'Kết thúc hành trình' : 'Dừng mô phỏng',
+                style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
           ),
+
         if (distanceText.isNotEmpty && durationText.isNotEmpty)
           buildRouteInfo(),
-        if (suggestions.isNotEmpty)
-          buildSuggestionList(),
+        if (suggestions.isNotEmpty) buildSuggestionList(),
       ],
     );
   }
@@ -841,16 +1020,33 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
     required String hintText,
     required IconData icon,
     required String type,
+    IconData? suffixIcon,
+    VoidCallback? onSuffixTap,
   }) {
     return TextField(
       controller: controller,
       decoration: InputDecoration(
         hintText: hintText,
-        prefixIcon: Icon(icon),
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 12,
+        ),
+        prefixIcon: Icon(icon, color: Colors.grey.shade600, size: 20),
+        suffixIcon: suffixIcon != null
+            ? IconButton(
+                icon: Icon(suffixIcon, color: Colors.orange, size: 20),
+                onPressed: onSuffixTap,
+                tooltip: 'Lấy vị trí hiện tại',
+                splashRadius: 20,
+              )
+            : null,
         filled: true,
         fillColor: Colors.white,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: Color(0xFF9156F1), width: 1.5),
         ),
       ),
       onChanged: (value) {
@@ -859,7 +1055,6 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
         } else {
           endLatLng = null;
         }
-
         searchPlace(value, type);
       },
       onTap: () {
@@ -879,14 +1074,11 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
       ),
       child: Text(
         'Khoảng cách tuyến đường: $distanceText\n'
-            'Thời gian dự kiến: $durationText\n'
-            'Đã đi: ${traveledDistanceKm.toStringAsFixed(2)} km / '
-            '${totalDistanceKm.toStringAsFixed(2)} km\n'
-            'Tốc độ: ${currentSpeedKmh.toStringAsFixed(0)} km/h',
-        style: const TextStyle(
-          fontSize: 15,
-          fontWeight: FontWeight.w600,
-        ),
+        'Thời gian dự kiến: $durationText\n'
+        'Đã đi: ${traveledDistanceKm.toStringAsFixed(2)} km / '
+        '${totalDistanceKm.toStringAsFixed(2)} km\n'
+        'Tốc độ: ${currentSpeedKmh.toStringAsFixed(0)} km/h',
+        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
       ),
     );
   }
@@ -898,9 +1090,7 @@ class _GoongMapScreenState extends State<GoongMapScreen> {
         color: Colors.white,
         borderRadius: BorderRadius.circular(12),
       ),
-      constraints: const BoxConstraints(
-        maxHeight: 250,
-      ),
+      constraints: const BoxConstraints(maxHeight: 250),
       child: ListView.builder(
         shrinkWrap: true,
         itemCount: suggestions.length,

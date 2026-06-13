@@ -127,6 +127,33 @@ class GoongMapService {
     return simplified;
   }
 
+  // Thêm hàm lấy địa chỉ từ tọa độ (Reverse Geocoding)
+  Future<String> reverseGeocode(LatLng location) async {
+    final url = Uri.https(
+      'rsapi.goong.io',
+      '/Geocode',
+      {
+        'latlng': '${location.latitude},${location.longitude}',
+        'api_key': goongApiKey,
+      },
+    );
+
+    try {
+      final response = await http.get(url).timeout(_requestTimeout);
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        if (data['results'] != null && data['results'].isNotEmpty) {
+          return data['results'][0]['formatted_address'];
+        }
+      }
+    } catch (e) {
+      // Bỏ qua lỗi và trả về chuỗi mặc định nếu rớt mạng
+    }
+
+    return 'Vị trí của bạn (${location.latitude.toStringAsFixed(4)}, ${location.longitude.toStringAsFixed(4)})';
+  }
+
   Future<RouteResult> getDirection({
     required LatLng startLatLng,
     required LatLng endLatLng,
